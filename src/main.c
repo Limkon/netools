@@ -2,6 +2,7 @@
 #include "target_parser.h"
 #include "history_ui.h"
 #include "monitor_stats.h"
+#include "app_settings_win.h"
 #include <ws2tcpip.h>
 #include <process.h>
 #include <commdlg.h>
@@ -18,6 +19,9 @@
 #pragma comment(linker,"/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 // --- 控件 ID 定义 ---
+#define ID_BTN_LOCAL_ADAPTERS 138
+#define ID_BTN_LOCAL_TCP 139
+#define ID_BTN_RESET_SETTINGS 140
 #define ID_BTN_MONITOR 128
 #define ID_BTN_CERT 129
 #define ID_COMBO_DNS_TYPE 130
@@ -343,6 +347,33 @@ void export_csv() {
     }
 }
 
+static void apply_preferences(const AppSettings* s) {
+    SetDlgItemInt(hMainWnd, ID_EDIT_TIMEOUT, s->timeoutMs, FALSE);
+    SetDlgItemInt(hMainWnd, ID_EDIT_COUNT, s->retryCount, FALSE);
+    SetDlgItemInt(hMainWnd, ID_EDIT_CONCURRENCY, s->concurrency, FALSE);
+    SetDlgItemInt(hMainWnd, ID_EDIT_INTERVAL, s->intervalMs, FALSE);
+    SetDlgItemTextW(hMainWnd, ID_EDIT_PORTS, s->ports);
+    SetDlgItemTextW(hMainWnd, ID_EDIT_SINGLE_PORT, s->singlePorts);
+    SetDlgItemTextW(hMainWnd, ID_EDIT_DNS_SERVER, s->dnsServer);
+    SendDlgItemMessageW(hMainWnd, ID_COMBO_DNS_TYPE, CB_SETCURSEL, s->dnsSelection, 0);
+    SendDlgItemMessageW(hMainWnd, ID_COMBO_ALERT, CB_SETCURSEL, s->alertSelection, 0);
+    CheckDlgButton(hMainWnd, ID_CHECK_LOCATION, s->showLocation ? BST_CHECKED : BST_UNCHECKED);
+}
+static int save_preferences(void) {
+    AppSettings s; app_settings_defaults(&s);
+    s.timeoutMs = GetDlgItemInt(hMainWnd, ID_EDIT_TIMEOUT, NULL, FALSE);
+    s.retryCount = GetDlgItemInt(hMainWnd, ID_EDIT_COUNT, NULL, FALSE);
+    s.concurrency = GetDlgItemInt(hMainWnd, ID_EDIT_CONCURRENCY, NULL, FALSE);
+    s.intervalMs = GetDlgItemInt(hMainWnd, ID_EDIT_INTERVAL, NULL, FALSE);
+    s.dnsSelection = (unsigned)SendDlgItemMessageW(hMainWnd, ID_COMBO_DNS_TYPE, CB_GETCURSEL, 0, 0);
+    s.alertSelection = (unsigned)SendDlgItemMessageW(hMainWnd, ID_COMBO_ALERT, CB_GETCURSEL, 0, 0);
+    s.showLocation = IsDlgButtonChecked(hMainWnd, ID_CHECK_LOCATION) == BST_CHECKED;
+    GetDlgItemTextW(hMainWnd, ID_EDIT_PORTS, s.ports, 512);
+    GetDlgItemTextW(hMainWnd, ID_EDIT_SINGLE_PORT, s.singlePorts, 512);
+    GetDlgItemTextW(hMainWnd, ID_EDIT_DNS_SERVER, s.dnsServer, 64);
+    return app_settings_save(HKEY_CURRENT_USER, APP_PREFERENCES_KEY, &s);
+}
+
 void start_task(TaskType type) {
     if (g_taskThread) {
         MessageBoxW(hMainWnd, L"请先中止或等待当前任务完成。", L"任务运行中", MB_OK);
@@ -356,6 +387,7 @@ void start_task(TaskType type) {
     if (!p) return;
     memset(p, 0, sizeof(ThreadParams));
 
+    int localTask = type == TASK_LOCAL_ADAPTERS || type == TASK_LOCAL_TCP;
     p->task = type;
     p->hwndNotify = hMainWnd;
     p->concurrency = GetDlgItemInt(hMainWnd, ID_EDIT_CONCURRENCY, NULL, FALSE);
@@ -384,7 +416,9 @@ void start_task(TaskType type) {
     // 获取归属地复选框状态
     p->showLocation = (IsDlgButtonChecked(hMainWnd, ID_CHECK_LOCATION) == BST_CHECKED);
 
-    if (type == TASK_DNS || type == TASK_TRACE || type == TASK_HTTP || type == TASK_CERT || type == TASK_MONITOR) {
+    if (localTask) {
+        p->targetInput = _wcsdup(L"本机（只读快照）");
+    } else if (type == TASK_DNS || type == TASK_TRACE || type == TASK_HTTP || type == TASK_CERT || type == TASK_MONITOR) {
         p->targetInput = get_alloc_text(GetDlgItem(hMainWnd, ID_EDIT_DIAG));
     } else if (type == TASK_SINGLE_SCAN) {
         p->targetInput = get_alloc_text(hEditSingleIp); 
@@ -423,12 +457,12 @@ void start_task(TaskType type) {
         }
     }
 
-    if (!p->targetInput || !*p->targetInput || p->timeoutMs < 100 || p->timeoutMs > 30000 ||
-        p->retryCount < 1 || p->retryCount > 100 || p->concurrency < 1 || p->concurrency > 32) {
+    if (!p->targetInput || !*p->targetInput || (!localTask && (p->timeoutMs < 100 || p->timeoutMs > 30000 ||
+        p->retryCount < 1 || p->retryCount > 100 || p->concurrency < 1 || p->concurrency > 32))) {
         MessageBoxW(hMainWnd, L"请输入目标；超时100-30000ms，Ping次数1-100，并发数1-32。", L"参数无效", MB_ICONWARNING);
         free_thread_params(p); return;
     }
-    if (type != TASK_EXTRACT && type != TASK_HTTP && type != TASK_CERT) {
+    if (!localTask && type != TASK_EXTRACT && type != TASK_HTTP && type != TASK_CERT) {
         int count = 0, portsCount = 1;
         wchar_t** targets = split_hosts(p->targetInput, &count);
         if (type == TASK_MONITOR && count == 1) {
@@ -521,14 +555,16 @@ void start_task(TaskType type) {
         wchar_t* http[] = {L"目标", L"HTTP状态码", L"耗时", L"协议", L"备注"};
         wchar_t* monitor[] = {L"目标", L"时间", L"RTT(ms)", L"窗口最小/平均/最大(ms)", L"窗口丢包率", L"窗口抖动(ms)"};
         wchar_t* cert[] = {L"目标", L"证书字段", L"值", L"校验/提醒", L"备注", L""};
-        wchar_t** cols = type == TASK_DNS ? dns : type == TASK_TRACE ? trace : type == TASK_MONITOR ? monitor : type == TASK_CERT ? cert : http;
-        int columns = type == TASK_DNS || type == TASK_MONITOR ? 6 : 5;
+        wchar_t* adapters[] = {L"适配器", L"属性", L"值", L"连接状态", L"接口索引", L"说明"};
+        wchar_t* tcp[] = {L"本地端点", L"远端端点", L"状态", L"PID", L"进程", L"协议"};
+        wchar_t** cols = type == TASK_LOCAL_ADAPTERS ? adapters : type == TASK_LOCAL_TCP ? tcp : type == TASK_DNS ? dns : type == TASK_TRACE ? trace : type == TASK_MONITOR ? monitor : type == TASK_CERT ? cert : http;
+        int columns = localTask || type == TASK_DNS || type == TASK_MONITOR ? 6 : 5;
         for (int i = 0; i < columns; ++i) {
             LVCOLUMNW col = {0}; col.mask = LVCF_TEXT | LVCF_WIDTH;
             col.pszText = cols[i]; col.cx = i == 0 ? 220 : 150;
             ListView_InsertColumn(hList, i, &col);
         }
-        entry = type == TASK_MONITOR ? thread_monitor : thread_diagnostics;
+        entry = localTask ? thread_local_info : type == TASK_MONITOR ? thread_monitor : thread_diagnostics;
     }
     g_taskThread = (HANDLE)_beginthreadex(NULL, 0, entry, p, 0, NULL);
     if (!g_taskThread) {
@@ -585,6 +621,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
     switch (message) {
     case WM_CREATE:
         {
+            hMainWnd = hWnd;
             hSystemFont = GetFixedSystemFont();
 
             int grp1Y = 10;
@@ -594,6 +631,9 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
             hEditFile = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD|WS_VISIBLE|ES_AUTOHSCROLL, 110, grp1Y+23, 300, 23, hWnd, (HMENU)ID_EDIT_FILE, hInst, NULL);
             CreateWindowW(L"BUTTON", L"浏览...", WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON, 420, grp1Y+23, 60, 23, hWnd, (HMENU)ID_BTN_BROWSE, hInst, NULL);
             CheckDlgButton(hWnd, ID_RADIO_FILE, BST_CHECKED);
+            CreateWindowW(L"BUTTON", L"本机网络", WS_CHILD|WS_VISIBLE, 500, grp1Y+23, 100, 23, hWnd, (HMENU)ID_BTN_LOCAL_ADAPTERS, hInst, NULL);
+            CreateWindowW(L"BUTTON", L"TCP连接", WS_CHILD|WS_VISIBLE, 610, grp1Y+23, 100, 23, hWnd, (HMENU)ID_BTN_LOCAL_TCP, hInst, NULL);
+            CreateWindowW(L"BUTTON", L"恢复默认参数", WS_CHILD|WS_VISIBLE, 730, grp1Y+23, 120, 23, hWnd, (HMENU)ID_BTN_RESET_SETTINGS, hInst, NULL);
 
             CreateWindowW(L"BUTTON", L"粘贴文本:", WS_CHILD|WS_VISIBLE|BS_AUTORADIOBUTTON, 30, grp1Y+55, 80, 20, hWnd, (HMENU)ID_RADIO_TEXT, hInst, NULL);
             hEditText = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD|WS_VISIBLE|WS_VSCROLL|ES_MULTILINE|ES_WANTRETURN, 110, grp1Y+55, 370, 90, hWnd, (HMENU)ID_EDIT_TEXT, hInst, NULL);
@@ -674,6 +714,12 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
             
             hStatus = CreateWindowExW(0, STATUSCLASSNAMEW, L"就绪 - 支持拖拽文件输入", WS_CHILD|WS_VISIBLE|SBARS_SIZEGRIP, 0, 0, 0, 0, hWnd, (HMENU)ID_STATUS_BAR, hInst, NULL);
 
+            SendMessageW(hEditPorts, EM_SETLIMITTEXT, 511, 0);
+            SendMessageW(hEditSinglePort, EM_SETLIMITTEXT, 511, 0);
+            AppSettings preferences;
+            int loaded = app_settings_load(HKEY_CURRENT_USER, APP_PREFERENCES_KEY, &preferences);
+            apply_preferences(&preferences);
+            if (!loaded) SendMessageW(hStatus, SB_SETTEXTW, 0, (LPARAM)L"参数记录无效或无法读取，已使用默认参数。");
             EnumChildWindows(hWnd, EnumChildProcSetFont, (LPARAM)hSystemFont);
         }
         break;
@@ -768,6 +814,15 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
         case ID_RADIO_TEXT:
             CheckDlgButton(hWnd, ID_RADIO_FILE, LOWORD(wParam)==ID_RADIO_FILE ? BST_CHECKED : BST_UNCHECKED);
             CheckDlgButton(hWnd, ID_RADIO_TEXT, LOWORD(wParam)==ID_RADIO_TEXT ? BST_CHECKED : BST_UNCHECKED);
+            break;
+        case ID_BTN_LOCAL_ADAPTERS: start_task(TASK_LOCAL_ADAPTERS); break;
+        case ID_BTN_LOCAL_TCP: start_task(TASK_LOCAL_TCP); break;
+        case ID_BTN_RESET_SETTINGS:
+            if (g_taskThread) { MessageBoxW(hWnd, L"请先结束当前任务。", L"任务运行中", MB_OK); break; }
+            if (MessageBoxW(hWnd, L"恢复超时、次数、并发、端口、DNS、间隔和提醒阈值等默认参数？不会删除历史记录或改变系统网络/代理。", L"恢复默认参数", MB_YESNO | MB_DEFBUTTON2) == IDYES) {
+                AppSettings defaults; app_settings_defaults(&defaults); apply_preferences(&defaults);
+                SendMessageW(hStatus, SB_SETTEXTW, 0, (LPARAM)(save_preferences() ? L"默认参数已恢复并保存。" : L"默认参数已恢复，但保存失败，请检查当前用户的注册表权限。"));
+            }
             break;
         case ID_BTN_HISTORY_SAVE:
         case ID_BTN_HISTORY_OPEN:
@@ -962,6 +1017,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
         }
 
     case WM_DESTROY:
+        if (!save_preferences()) MessageBoxW(NULL, L"常用参数保存失败；本次检测结果和历史文件不受影响。", L"参数记忆", MB_ICONWARNING);
         if (isProxySet) proxy_unset_system();
         PostQuitMessage(0);
         break;
