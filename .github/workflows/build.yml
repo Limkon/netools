@@ -18,10 +18,35 @@ jobs:
       run: cmake -B ${{github.workspace}}/build -DCMAKE_BUILD_TYPE=Release
 
     - name: Build
-      run: cmake --build ${{github.workspace}}/build --config Release
+      shell: pwsh
+      run: |
+        cmake --build "${{github.workspace}}/build" --config Release 2>&1 | Tee-Object -FilePath compiler.log
+        $buildExit = $LASTEXITCODE
+        if ($buildExit -ne 0) {
+          Get-Content compiler.log | Where-Object { $_ -match 'error|fatal' } | Select-Object -First 40 | ForEach-Object {
+            $message = $_.Replace('%', '%25')
+            Write-Host "::error::$message"
+          }
+        }
+        exit $buildExit
 
     - name: Test
       run: ctest --test-dir ${{github.workspace}}/build -C Release --output-on-failure
+
+    - name: Window startup and shutdown smoke test
+      shell: pwsh
+      run: |
+        $app = Start-Process -FilePath "${{github.workspace}}/build/Release/NetToolPro.exe" -PassThru
+        try {
+          Start-Sleep -Seconds 3
+          $app.Refresh()
+          if ($app.HasExited) { throw "Application exited during startup: $($app.ExitCode)" }
+          if (-not $app.CloseMainWindow()) { throw "Main window was not created" }
+          if (-not $app.WaitForExit(10000)) { throw "Application did not shut down" }
+          if ($app.ExitCode -ne 0) { throw "Application exited with code $($app.ExitCode)" }
+        } finally {
+          if (-not $app.HasExited) { Stop-Process -Id $app.Id -Force }
+        }
 
     - name: Upload Artifact
       # 修复点：升级 upload-artifact 到 v4

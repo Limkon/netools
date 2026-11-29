@@ -11,11 +11,15 @@ add_compile_definitions(UNICODE _UNICODE _WIN32_WINNT=0x0601)
 
 # 2. 强制 MSVC 使用 UTF-8 读取源码并生成执行字符集
 if(MSVC)
-    add_compile_options(/utf-8)
+    add_compile_options(/utf-8 /we4013)
 endif()
 
 # 包含源文件 - [修复] 添加了缺失的 ipv4/ipv6/domain 模块文件
 set(PROJECT_SOURCES
+    src/history.c
+    src/history_ui.c
+    src/monitor_stats.c
+    src/network_monitor.c
     src/target_parser.c
     src/network_diagnostics.c
     src/main.c
@@ -52,6 +56,8 @@ if(WIN32)
         advapi32
         comdlg32
         shell32
+        dnsapi
+        crypt32
         wininet
     )
     set_target_properties(NetToolPro PROPERTIES WIN32_EXECUTABLE ON)
@@ -62,4 +68,7 @@ if(BUILD_TESTING)
     add_executable(target_parser_tests tests/target_parser_tests.c src/target_parser.c)
     target_include_directories(target_parser_tests PRIVATE src)
     add_test(NAME target_parser COMMAND target_parser_tests)
+    add_executable(inspection_tests tests/inspection_tests.c src/history.c src/monitor_stats.c)
+    target_include_directories(inspection_tests PRIVATE src)
+    add_test(NAME inspection COMMAND inspection_tests)
 endif()
