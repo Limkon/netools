@@ -248,7 +248,7 @@ static void report_certificate(ThreadParams* p, HINTERNET request, const wchar_t
     PCERT_EXTENSION extension = CertFindExtension(szOID_SUBJECT_ALT_NAME2, cert->pCertInfo->cExtension, cert->pCertInfo->rgExtension);
     CERT_ALT_NAME_INFO* names = NULL;
     DWORD bytes = 0; unsigned shown = 0;
-    if (extension && CertDecodeObjectEx(X509_ASN_ENCODING, X509_ALTERNATE_NAME, extension->Value.pbData,
+    if (extension && CryptDecodeObjectEx(X509_ASN_ENCODING, X509_ALTERNATE_NAME, extension->Value.pbData,
             extension->Value.cbData, CRYPT_DECODE_ALLOC_FLAG, NULL, &names, &bytes)) {
         for (DWORD i = 0; i < names->cAltEntry && !is_task_stopped(); ++i) {
             CERT_ALT_NAME_ENTRY* name = &names->rgAltEntry[i];

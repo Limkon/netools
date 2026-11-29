@@ -11,7 +11,7 @@ add_compile_definitions(UNICODE _UNICODE _WIN32_WINNT=0x0601)
 
 # 2. 强制 MSVC 使用 UTF-8 读取源码并生成执行字符集
 if(MSVC)
-    add_compile_options(/utf-8)
+    add_compile_options(/utf-8 /we4013)
 endif()
 
 # 包含源文件 - [修复] 添加了缺失的 ipv4/ipv6/domain 模块文件
