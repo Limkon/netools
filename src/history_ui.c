@@ -126,7 +126,13 @@ int history_ui_open(HWND owner, HWND list, unsigned* task, int* complete, wchar_
     history_free(&h);
     return 1;
 }
-typedef struct { HWND list; unsigned count; } DifferenceContext;
+typedef struct { HWND list; unsigned count; int prepared; } DifferenceContext;
+static void prepare_differences(DifferenceContext* ctx) {
+    if (ctx->prepared) return;
+    wchar_t* columns[] = {L"目标", L"键/状态", L"变化", L"历史值", L"当前值", L"说明"};
+    clear_columns(ctx->list, 6, columns);
+    ctx->prepared = 1;
+}
 static void summarize(const wchar_t* const* row, wchar_t* out) {
     out[0] = 0;
     if (!row) return;
@@ -137,6 +143,7 @@ static void summarize(const wchar_t* const* row, wchar_t* out) {
 }
 static void difference(void* arg, const wchar_t* kind, const wchar_t* const* before, const wchar_t* const* after) {
     DifferenceContext* ctx = arg;
+    prepare_differences(ctx);
     wchar_t old[513], current[513]; summarize(before, old); summarize(after, current);
     const wchar_t* const* key = after ? after : before;
     const wchar_t* row[] = {key[0], key[1], kind, old, current, L"差异仅代表所选快照，不等于服务已关闭"};
@@ -154,13 +161,13 @@ int history_ui_compare(HWND owner, HWND list, unsigned task, int complete, const
         MessageBoxW(owner, L"请选择同一种检测类型和相同列配置的快照。", L"无法对比", MB_ICONWARNING); goto cleanup;
     }
     if (MessageBoxW(owner, L"将历史快照与当前结果对比，并替换结果列表。参数/目标范围不同、已中止任务以及手动删除行均可能造成差异；扫描结果缺失不能直接判定端口关闭。是否继续？", L"确认对比（建议先保存当前快照）", MB_YESNO | MB_DEFBUTTON2) != IDYES) goto cleanup;
-    wchar_t* columns[] = {L"目标", L"键/状态", L"变化", L"历史值", L"当前值", L"说明"};
-    clear_columns(list, 6, columns);
-    DifferenceContext ctx = {list, 0};
+    DifferenceContext ctx = {list, 0, 0};
     ok = history_compare(&before, &current, task == TASK_PING ? 1 : task == TASK_DNS ? 4 : 2, difference, &ctx);
     if (ok && !ctx.count) {
+        prepare_differences(&ctx);
         const wchar_t* row[] = {L"无差异", L"", L"一致", L"", L"", L"仅比较结果；DNS忽略TTL"}; add_row(list, row, 6);
     }
+    if (!ok) MessageBoxW(owner, L"对比失败，可能内存不足。原始结果未更改。", L"历史对比", MB_ICONERROR);
 cleanup:
     history_free(&before); history_free(&current);
     return ok;

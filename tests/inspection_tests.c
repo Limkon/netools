@@ -64,6 +64,17 @@ static void test_history(void) {
     file = tmpfile(); CHECK(file); CHECK(history_write(file, &empty)); rewind(file);
     CHECK(history_read(file, &read)); CHECK(read.count == 0); history_free(&read); fclose(file);
 }
+static void test_unordered_history(void) {
+    wchar_t* a[] = {L"b",L"80",L"Open",L"",L"",L"", L"a",L"443",L"Open",L"",L"",L""};
+    wchar_t* b[] = {L"a",L"443",L"Open",L"",L"",L"", L"b",L"80",L"Open",L"",L"",L""};
+    History x = {0}, y = {0}; x.task = y.task = 2; x.columns = y.columns = 3;
+    x.count = y.count = 2; x.cells = a; y.cells = b;
+    added = removed = changed = 0;
+    CHECK(history_compare(&x, &y, 2, difference, NULL)); CHECK(!added && !removed && !changed);
+    b[1] = L"444";
+    CHECK(history_compare(&x, &y, 2, difference, NULL)); CHECK(added == 1 && removed == 1);
+    y.task = 1; CHECK(!history_compare(&x, &y, 2, difference, NULL));
+}
 static void test_dns_compare(void) {
     wchar_t* a[] = {L"example.com",L"A",L"1.2.3.4",L"系统DNS",L"123",L"example.com"};
     wchar_t* b[] = {L"example.com",L"A",L"1.2.3.4",L"系统DNS",L"122",L"example.com"};
@@ -73,4 +84,4 @@ static void test_dns_compare(void) {
     b[2] = L"1.2.3.5";
     CHECK(history_compare(&x, &y, 4, difference, NULL)); CHECK(added == 1 && removed == 1);
 }
-int main(void) { test_stats(); test_history(); test_dns_compare(); puts("inspection tests passed"); return 0; }
+int main(void) { test_stats(); test_history(); test_unordered_history(); test_dns_compare(); puts("inspection tests passed"); return 0; }
