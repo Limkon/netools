@@ -11,6 +11,7 @@
 #include <shlobj.h>
 #include <stdlib.h> 
 #include <wchar.h>
+#include <stdint.h>
 
 #pragma comment(lib, "comctl32.lib")
 
@@ -251,50 +252,46 @@ void DeleteSelectedItems() {
 void RemoveDuplicateItems() {
     int count = ListView_GetItemCount(hList);
     if (count <= 1) return;
-    
-    // 如果数据量巨大，提示一下
-    if (count > 5000) {
-        if (MessageBoxW(hMainWnd, L"数据量较大，去重可能需要一点时间，是否继续？", L"提示", MB_YESNO) == IDNO) return;
+    if (g_currentTask == TASK_MONITOR) {
+        MessageBoxW(hMainWnd, L"持续Ping中的重复样本有统计意义，不能按目标去重。", L"提示", MB_OK); return;
     }
-
-    SendMessage(hList, WM_SETREDRAW, FALSE, 0);
-    
-    // 使用双重循环去重，保留第一次出现的项
-    for (int i = 0; i < count; i++) {
-        wchar_t key1[256] = {0};
-        ListView_GetItemText(hList, i, 0, key1, 255);
-        
-        // 如果是端口扫描，不仅比较IP，还要比较端口 (第2列)
-        if (g_currentTask == TASK_SCAN || g_currentTask == TASK_SINGLE_SCAN) {
-             wchar_t port[32];
-             ListView_GetItemText(hList, i, 1, port, 31);
-             wcscat_s(key1, 256, L":");
-             wcscat_s(key1, 256, port);
+    unsigned columns = (g_currentTask == TASK_SCAN || g_currentTask == TASK_SINGLE_SCAN) ? 2 :
+        (g_currentTask == TASK_PING || g_currentTask == TASK_EXTRACT) ? 1 : (unsigned)Header_GetItemCount(ListView_GetHeader(hList));
+    if (!columns || columns > 6) return;
+    typedef struct { uint64_t hash; int rowPlusOne; } Slot;
+    size_t capacity = 1;
+    while (capacity < (size_t)count * 2) capacity *= 2;
+    Slot* table = calloc(capacity, sizeof(*table));
+    unsigned char* duplicate = calloc(count, 1);
+    if (!table || !duplicate) { free(table); free(duplicate); return; }
+    wchar_t cells[6][513], other[513];
+    for (int row = 0; row < count; ++row) {
+        uint64_t hash = UINT64_C(14695981039346656037);
+        for (unsigned c = 0; c < columns; ++c) {
+            ListView_GetItemText(hList, row, c, cells[c], 513);
+            for (const wchar_t* text = cells[c]; *text; ++text) { hash ^= (uint16_t)*text; hash *= UINT64_C(1099511628211); }
+            hash ^= 0xffff; hash *= UINT64_C(1099511628211);
         }
-
-        // 内层循环倒序，方便删除
-        for (int j = count - 1; j > i; j--) {
-            wchar_t key2[256] = {0};
-            ListView_GetItemText(hList, j, 0, key2, 255);
-            
-            if (g_currentTask == TASK_SCAN || g_currentTask == TASK_SINGLE_SCAN) {
-                 wchar_t port[32];
-                 ListView_GetItemText(hList, j, 1, port, 31);
-                 wcscat_s(key2, 256, L":");
-                 wcscat_s(key2, 256, port);
+        size_t at = (size_t)hash & (capacity - 1);
+        while (table[at].rowPlusOne) {
+            if (table[at].hash == hash) {
+                int equal = 1;
+                for (unsigned c = 0; equal && c < columns; ++c) {
+                    ListView_GetItemText(hList, table[at].rowPlusOne - 1, c, other, 513);
+                    equal = !wcscmp(cells[c], other);
+                }
+                if (equal) { duplicate[row] = 1; break; }
             }
-
-            if (wcscmp(key1, key2) == 0) {
-                ListView_DeleteItem(hList, j);
-                count--; // 更新总数
-            }
+            at = (at + 1) & (capacity - 1);
         }
+        if (!duplicate[row]) { table[at].hash = hash; table[at].rowPlusOne = row + 1; }
     }
-    SendMessage(hList, WM_SETREDRAW, TRUE, 0);
-    
-    wchar_t msg[64];
-    swprintf_s(msg, 64, L"去重完成，当前剩余 %d 项", count);
-    MessageBoxW(hMainWnd, msg, L"完成", MB_OK);
+    SendMessageW(hList, WM_SETREDRAW, FALSE, 0);
+    for (int row = count - 1; row >= 0; --row) if (duplicate[row]) ListView_DeleteItem(hList, row);
+    SendMessageW(hList, WM_SETREDRAW, TRUE, 0); InvalidateRect(hList, NULL, TRUE);
+    free(table); free(duplicate);
+    wchar_t message[80]; swprintf_s(message, 80, L"去重完成，剩余 %d 项；DNS和证书按整行匹配。", ListView_GetItemCount(hList));
+    MessageBoxW(hMainWnd, message, L"完成", MB_OK);
 }
 
 static void write_csv_cell(FILE* fp, const wchar_t* text) {
