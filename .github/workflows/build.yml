@@ -18,7 +18,17 @@ jobs:
       run: cmake -B ${{github.workspace}}/build -DCMAKE_BUILD_TYPE=Release
 
     - name: Build
-      run: cmake --build ${{github.workspace}}/build --config Release
+      shell: pwsh
+      run: |
+        cmake --build "${{github.workspace}}/build" --config Release 2>&1 | Tee-Object -FilePath compiler.log
+        $buildExit = $LASTEXITCODE
+        if ($buildExit -ne 0) {
+          Get-Content compiler.log | Where-Object { $_ -match 'error|fatal' } | Select-Object -First 40 | ForEach-Object {
+            $message = $_.Replace('%', '%25')
+            Write-Host "::error::$message"
+          }
+        }
+        exit $buildExit
 
     - name: Test
       run: ctest --test-dir ${{github.workspace}}/build -C Release --output-on-failure
