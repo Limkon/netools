@@ -31,7 +31,17 @@ jobs:
         exit $buildExit
 
     - name: Test
-      run: ctest --test-dir ${{github.workspace}}/build -C Release --output-on-failure
+      shell: pwsh
+      run: |
+        ctest --test-dir "${{github.workspace}}/build" -C Release --output-on-failure 2>&1 | Tee-Object -FilePath tests.log
+        $testExit = $LASTEXITCODE
+        if ($testExit -ne 0) {
+          Get-Content tests.log | Select-Object -First 40 | ForEach-Object {
+            $message = $_.Replace('%', '%25')
+            Write-Host "::error::$message"
+          }
+        }
+        exit $testExit
 
     - name: Window startup and shutdown smoke test
       shell: pwsh

@@ -19,7 +19,9 @@ typedef enum {
     TASK_HTTP,
     TASK_EXTRACT,
     TASK_MONITOR,
-    TASK_CERT
+    TASK_CERT,
+    TASK_LOCAL_ADAPTERS,
+    TASK_LOCAL_TCP
 } TaskType;
 
 typedef struct {
@@ -36,6 +38,8 @@ typedef struct {
     int timeoutMs;
     int showLocation; 
 } ThreadParams;
+
+unsigned int __stdcall thread_local_info(void* arg);
 
 unsigned int __stdcall thread_monitor(void* arg);
 

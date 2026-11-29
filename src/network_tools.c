@@ -2,6 +2,7 @@
 #include "network_modules.h" // 引入拆分后的模块定义
 #include <wininet.h>
 #include "target_parser.h"
+#include "local_info.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <process.h>
@@ -345,4 +346,21 @@ int proxy_unset_system() {
     refresh_internet_settings();
     g_hasBackup = 0;
     return 1;
+}
+
+
+static void local_result(void* context, const wchar_t* a, const wchar_t* b, const wchar_t* c,
+                         const wchar_t* d, const wchar_t* e, const wchar_t* f) {
+    ThreadParams* p = context;
+    if (!is_task_stopped()) post_result(p->hwndNotify, a, b, c, d, e, f);
+}
+static int local_stopped(void* context) { (void)context; return is_task_stopped(); }
+unsigned int __stdcall thread_local_info(void* arg) {
+    ThreadParams* p = arg;
+    HWND hwnd = p->hwndNotify;
+    post_log(hwnd, 0, L"正在读取本机网络信息（只读，不发起网络检测）…");
+    int ok = local_info_collect(p->task == TASK_LOCAL_TCP, local_result, local_stopped, p);
+    free_thread_params(p);
+    post_finish(hwnd, is_task_stopped() ? L"本机信息读取已中止。" : ok ? L"本机网络快照完成；再次点击按钮可刷新。" : L"本机信息读取部分失败，请查看错误行。");
+    return 0;
 }

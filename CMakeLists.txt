@@ -16,6 +16,9 @@ endif()
 
 # 包含源文件 - [修复] 添加了缺失的 ipv4/ipv6/domain 模块文件
 set(PROJECT_SOURCES
+    src/app_settings.c
+    src/app_settings_win.c
+    src/local_info.c
     src/history.c
     src/history_ui.c
     src/monitor_stats.c
@@ -71,4 +74,14 @@ if(BUILD_TESTING)
     add_executable(inspection_tests tests/inspection_tests.c src/history.c src/monitor_stats.c)
     target_include_directories(inspection_tests PRIVATE src)
     add_test(NAME inspection COMMAND inspection_tests)
+    add_executable(settings_tests tests/settings_tests.c src/app_settings.c src/target_parser.c)
+    target_include_directories(settings_tests PRIVATE src)
+    add_test(NAME settings COMMAND settings_tests)
+    if(WIN32)
+        add_executable(local_info_windows_tests tests/local_info_windows_tests.c src/local_info.c src/app_settings.c src/app_settings_win.c src/target_parser.c)
+        target_include_directories(local_info_windows_tests PRIVATE src)
+        target_link_libraries(local_info_windows_tests PRIVATE ws2_32 iphlpapi advapi32)
+        add_test(NAME local_info_windows COMMAND local_info_windows_tests)
+        set_tests_properties(local_info_windows PROPERTIES TIMEOUT 30)
+    endif()
 endif()

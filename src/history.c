@@ -64,7 +64,7 @@ int history_read(FILE* f, History* out) {
     remaining -= 4;
     if (!read_number(f, &h.task, &remaining) || !read_number(f, &h.complete, &remaining) ||
         !read_number(f, &h.columns, &remaining) || !read_number(f, &h.count, &remaining) ||
-        !read_number(f, &reserved, &remaining) || reserved || h.complete > 1 || h.task < 1 || h.task > 9 ||
+        !read_number(f, &reserved, &remaining) || reserved || h.complete > 1 || h.task < 1 || h.task > 11 ||
         !h.columns || h.columns > HISTORY_COLUMNS || h.count > HISTORY_MAX_ROWS) return 0;
     h.cells = calloc((size_t)h.count * HISTORY_COLUMNS + 1, sizeof(*h.cells));
     if (!h.cells || !read_text(f, &h.description, HISTORY_DESCRIPTION_LIMIT, &remaining)) goto error;
