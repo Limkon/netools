@@ -1,6 +1,9 @@
 name: Build C Win32 Project
 
 on:
+  pull_request:
+  push:
+    branches: [master]
   workflow_dispatch:
 
 jobs:
@@ -16,6 +19,9 @@ jobs:
 
     - name: Build
       run: cmake --build ${{github.workspace}}/build --config Release
+
+    - name: Test
+      run: ctest --test-dir ${{github.workspace}}/build -C Release --output-on-failure
 
     - name: Upload Artifact
       # 修复点：升级 upload-artifact 到 v4

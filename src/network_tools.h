@@ -14,6 +14,9 @@ typedef enum {
     TASK_PING = 1,
     TASK_SCAN,
     TASK_SINGLE_SCAN,
+    TASK_DNS,
+    TASK_TRACE,
+    TASK_HTTP,
     TASK_EXTRACT
 } TaskType;
 
@@ -21,6 +24,8 @@ typedef struct {
     HWND hwndNotify;
     wchar_t* targetInput;  
     wchar_t* portsInput;   
+    TaskType task;
+    int concurrency;
     int retryCount;
     int timeoutMs;
     int showLocation; 
@@ -42,6 +47,11 @@ unsigned int __stdcall thread_single_scan(void* arg);
 unsigned int __stdcall thread_extract_ip(void* arg);
 
 void free_thread_params(ThreadParams* params);
+
+unsigned int __stdcall thread_diagnostics(void* arg);
+int resolve_host(const wchar_t* host, void* addrOut);
+void post_log(HWND hwnd, int progress, const wchar_t* text);
+void post_finish(HWND hwnd, const wchar_t* msg);
 
 // UI 辅助
 void post_result(HWND hwnd, const wchar_t* col1, const wchar_t* col2, const wchar_t* col3, const wchar_t* col4, const wchar_t* col5, const wchar_t* col6);

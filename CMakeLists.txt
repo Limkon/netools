@@ -7,7 +7,7 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 
 # === 核心修复：解决乱码的关键 ===
 # 1. 定义 Unicode 宏，启用 Windows 宽字符 API
-add_compile_definitions(UNICODE _UNICODE)
+add_compile_definitions(UNICODE _UNICODE _WIN32_WINNT=0x0601)
 
 # 2. 强制 MSVC 使用 UTF-8 读取源码并生成执行字符集
 if(MSVC)
@@ -16,6 +16,8 @@ endif()
 
 # 包含源文件 - [修复] 添加了缺失的 ipv4/ipv6/domain 模块文件
 set(PROJECT_SOURCES
+    src/target_parser.c
+    src/network_diagnostics.c
     src/main.c
     src/network_tools.c
     src/network_ipv4.c
@@ -25,6 +27,7 @@ set(PROJECT_SOURCES
 
 # 包含头文件 - [建议] 添加 network_modules.h 以便 IDE 识别
 set(PROJECT_HEADERS
+    src/target_parser.h
     src/network_tools.h
     src/network_modules.h
 )
@@ -35,6 +38,7 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/resources/NetToolPro.rc")
 endif()
 
 add_executable(NetToolPro ${PROJECT_SOURCES} ${PROJECT_HEADERS})
+target_include_directories(NetToolPro PRIVATE resources)
 
 # 链接 Windows 系统库
 if(WIN32)
@@ -46,7 +50,16 @@ if(WIN32)
         user32
         kernel32
         advapi32
+        comdlg32
+        shell32
         wininet
     )
     set_target_properties(NetToolPro PROPERTIES WIN32_EXECUTABLE ON)
+endif()
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(target_parser_tests tests/target_parser_tests.c src/target_parser.c)
+    target_include_directories(target_parser_tests PRIVATE src)
+    add_test(NAME target_parser COMMAND target_parser_tests)
 endif()
