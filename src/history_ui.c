@@ -1,6 +1,6 @@
+#include "network_tools.h"
 #include "history_ui.h"
 #include "history.h"
-#include "network_tools.h"
 #include <commctrl.h>
 #include <commdlg.h>
 #include <shlobj.h>
