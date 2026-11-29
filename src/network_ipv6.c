@@ -18,6 +18,7 @@ int ipv6_ping_host(struct sockaddr_in6* dest, int retry, int timeout, long* outR
     // 缓冲区大小必须足够大以容纳 ICMPV6_ECHO_REPLY 结构 + 数据 + 填充
     DWORD replySize = sizeof(ICMPV6_ECHO_REPLY) + sizeof(sendData) + 128; 
     void* replyBuffer = malloc(replySize);
+    if (!replyBuffer) { IcmpCloseHandle(hIcmp); return 0; }
 
     struct sockaddr_in6 source = {0};
     source.sin6_family = AF_INET6; // 让系统自动选择源地址
@@ -84,8 +85,11 @@ int ipv6_tcp_scan(struct sockaddr_in6* dest, int port, int timeout) {
     tv.tv_usec = (timeout % 1000) * 1000;
 
     int ret = select(0, NULL, &writeFds, NULL, &tv);
+    int error = 0;
+    int errorSize = sizeof(error);
+    int open = ret > 0 && getsockopt(sock, SOL_SOCKET, SO_ERROR, (char*)&error, &errorSize) == 0 && error == 0;
     closesocket(sock);
-    return (ret > 0);
+    return open;
 }
 
 // --- IPv6 提取逻辑 ---

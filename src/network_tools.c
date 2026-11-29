@@ -1,6 +1,7 @@
 #include "network_tools.h"
 #include "network_modules.h" // 引入拆分后的模块定义
 #include <wininet.h>
+#include "target_parser.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <process.h>
@@ -15,19 +16,19 @@
 static DWORD g_originalProxyEnable = 0;
 static wchar_t g_originalProxyServer[256] = {0};
 static int g_hasBackup = 0;
-static volatile int g_stopSignal = 0; // 全局停止信号
+static volatile LONG g_stopSignal = 0; // 全局停止信号
 
 // --- 任务控制信号 ---
 void signal_stop_task() {
-    g_stopSignal = 1;
+    InterlockedExchange(&g_stopSignal, 1);
 }
 
 void reset_stop_task() {
-    g_stopSignal = 0;
+    InterlockedExchange(&g_stopSignal, 0);
 }
 
 int is_task_stopped() {
-    return g_stopSignal;
+    return InterlockedCompareExchange(&g_stopSignal, 0, 0);
 }
 
 // --- 字符串转换辅助 ---
@@ -83,225 +84,159 @@ int resolve_host(const wchar_t* host, void* addrOut) {
     return type;
 }
 
-// --- 列表处理辅助 ---
-wchar_t** split_hosts(const wchar_t* input, int* count) {
-    if (!input) { *count = 0; return NULL; }
-    
-    wchar_t* copy = _wcsdup(input);
-    int capacity = 10;
-    wchar_t** list = (wchar_t**)malloc(sizeof(wchar_t*) * capacity);
-    int n = 0;
-
-    wchar_t* context = NULL;
-    wchar_t* token = wcstok_s(copy, L" \t\n\r,", &context);
-    while (token) {
-        if (n >= capacity) {
-            capacity *= 2;
-            list = (wchar_t**)realloc(list, sizeof(wchar_t*) * capacity);
-        }
-        list[n++] = _wcsdup(token);
-        token = wcstok_s(NULL, L" \t\n\r,", &context);
-    }
-    
-    free(copy);
-    *count = n;
-    return list;
-}
-
-void free_string_list(wchar_t** list, int count) {
-    if(!list) return;
-    for (int i = 0; i < count; i++) free(list[i]);
-    free(list);
-}
-
-int* parse_ports(const wchar_t* portStr, int* count) {
-    if (!portStr) { *count = 0; return NULL; }
-    
-    int* ports = (int*)malloc(sizeof(int) * 65535); 
-    int n = 0;
-    
-    wchar_t* copy = _wcsdup(portStr);
-    wchar_t* context = NULL;
-    wchar_t* token = wcstok_s(copy, L",", &context);
-    
-    while (token) {
-        if (wcschr(token, L'-')) {
-            int start, end;
-            if (swscanf_s(token, L"%d-%d", &start, &end) == 2) {
-                for (int i = start; i <= end; i++) ports[n++] = i;
-            }
-        } else {
-            int p = _wtoi(token);
-            if (p > 0) ports[n++] = p;
-        }
-        token = wcstok_s(NULL, L",", &context);
-    }
-    free(copy);
-    *count = n;
-    return ports;
-}
-
 // --- UI 消息辅助 ---
 void post_result(HWND hwnd, const wchar_t* col1, const wchar_t* col2, const wchar_t* col3, const wchar_t* col4, const wchar_t* col5, const wchar_t* col6) {
-    wchar_t buffer[1024];
-    // 格式化并通过管道符分隔，UI层会解析并插入列表
-    swprintf_s(buffer, 1024, L"%s|%s|%s|%s|%s|%s", 
-             col1 ? col1 : L"", 
-             col2 ? col2 : L"", 
-             col3 ? col3 : L"", 
-             col4 ? col4 : L"", 
-             col5 ? col5 : L"",
-             col6 ? col6 : L"-"); 
-    
+    wchar_t buffer[3100];
+    const wchar_t* cells[] = {col1, col2, col3, col4, col5, col6};
+    size_t at = 0;
+    for (int col = 0; col < 6; ++col) {
+        const wchar_t* text = cells[col] ? cells[col] : L"";
+        for (int i = 0; text[i] && i < 512; ++i)
+            buffer[at++] = text[i] == L'|' || text[i] == L'\r' || text[i] == L'\n' ? L' ' : text[i];
+        if (col < 5) buffer[at++] = L'|';
+    }
+    buffer[at] = 0;
     wchar_t* msg = _wcsdup(buffer);
-    PostMessageW(hwnd, WM_USER_RESULT, 0, (LPARAM)msg);
+    if (msg && !PostMessageW(hwnd, WM_USER_RESULT, 0, (LPARAM)msg)) free(msg);
 }
 
 void post_log(HWND hwnd, int progress, const wchar_t* text) {
     wchar_t* msg = _wcsdup(text);
-    PostMessageW(hwnd, WM_USER_LOG, (WPARAM)progress, (LPARAM)msg);
+    if (msg && !PostMessageW(hwnd, WM_USER_LOG, (WPARAM)progress, (LPARAM)msg)) free(msg);
 }
 
 void post_finish(HWND hwnd, const wchar_t* msg) {
-    PostMessageW(hwnd, WM_USER_FINISH, 0, (LPARAM)_wcsdup(msg));
+    wchar_t* copy = _wcsdup(msg);
+    if (copy && !PostMessageW(hwnd, WM_USER_FINISH, 0, (LPARAM)copy)) free(copy);
 }
 
 // --- 任务线程逻辑 ---
 
-unsigned int __stdcall thread_ping(void* arg) {
-    ThreadParams* p = (ThreadParams*)arg;
-    int count;
-    wchar_t** hosts = split_hosts(p->targetInput, &count);
-    HWND hwnd = p->hwndNotify; 
+typedef union { struct sockaddr_in v4; struct sockaddr_in6 v6; } HostAddress;
 
-    // 初始化 IPv4 库 (如果需要显示归属地)
-    if (p->showLocation) ipv4_init_qqwry();
-    
-    for (int i = 0; i < count; i++) {
-        if (g_stopSignal) { post_log(hwnd, 0, L"任务已中止"); break; }
+typedef struct {
+    HostAddress* addresses;
+    int* types;
+    ThreadParams* params;
+    wchar_t** hosts;
+    int* ports;
+    int portCount;
+    int total;
+    int ping;
+    volatile LONG next;
+    LONG completed;
+    CRITICAL_SECTION reportLock;
+} Batch;
 
-        wchar_t statusMsg[256];
-        swprintf_s(statusMsg, 256, L"正在 Ping (%d/%d): %s...", i + 1, count, hosts[i]);
-        post_log(hwnd, (i * 100) / count, statusMsg);
-
-        // 解析地址 (自动识别 IPv4 或 IPv6)
-        union {
-            struct sockaddr_in v4;
-            struct sockaddr_in6 v6;
-        } addr;
-        
-        int type = resolve_host(hosts[i], &addr);
-        
-        wchar_t location[256] = {0};
-        int success = 0;
-        long avgRtt = 0;
-        int ttl = 0;
-
-        if (type == 4) {
-            // IPv4: 获取归属地并 Ping
-            if (p->showLocation) {
-                 ipv4_get_location(inet_ntoa(addr.v4.sin_addr), location, 256);
-            }
-            success = ipv4_ping_host(addr.v4.sin_addr.s_addr, p->retryCount, p->timeoutMs, &avgRtt, &ttl);
-        } 
-        else if (type == 6) {
-            // IPv6: 暂无归属地库，显示类型
-            wcscpy_s(location, 256, L"IPv6地址");
-            success = ipv6_ping_host(&addr.v6, p->retryCount, p->timeoutMs, &avgRtt, &ttl);
-        }
-        else {
-             // 解析失败
-             post_result(hwnd, hosts[i], L"无效地址", L"N/A", L"100", L"N/A", L"未知");
-             continue;
-        }
-
-        if (g_stopSignal) break;
-
-        wchar_t rttStr[32], lossStr[32], ttlStr[32];
-        if (success) {
-            swprintf_s(rttStr, 32, L"%ld", avgRtt);
-            // 简单实现：只要通了就算 0% 丢包，如果完全不通下面会显示超时
-            swprintf_s(lossStr, 32, L"0"); 
-            swprintf_s(ttlStr, 32, L"%d", ttl);
-            post_result(hwnd, hosts[i], L"在线", rttStr, lossStr, ttlStr, location);
-        } else {
-            post_result(hwnd, hosts[i], L"超时", L"N/A", L"100", L"N/A", location);
-        }
-    }
-
-    free_string_list(hosts, count);
-    if (p->showLocation) ipv4_cleanup_qqwry();
-    free_thread_params(p);
-    
-    if (g_stopSignal) post_finish(hwnd, L"任务已由用户中止。");
-    else post_finish(hwnd, L"批量 Ping 任务完成。");
-    return 0;
-}
-
-unsigned int __stdcall thread_port_scan(void* arg) {
-    ThreadParams* p = (ThreadParams*)arg;
-    int hostCount, portCount;
-    wchar_t** hosts = split_hosts(p->targetInput, &hostCount);
-    int* ports = parse_ports(p->portsInput, &portCount);
-    HWND hwnd = p->hwndNotify;
-
-    if (p->showLocation) ipv4_init_qqwry();
-
-    int total = hostCount * portCount;
-    int current = 0;
-
-    for (int i = 0; i < hostCount; i++) {
-        if (g_stopSignal) break; 
-        
-        union {
-            struct sockaddr_in v4;
-            struct sockaddr_in6 v6;
-        } addr;
-        
-        // 针对每个主机只解析一次
-        int type = resolve_host(hosts[i], &addr);
-        wchar_t location[256] = {0};
-
+static unsigned int __stdcall batch_worker(void* arg) {
+    Batch* b = arg;
+    ThreadParams* p = b->params;
+    while (!is_task_stopped()) {
+        LONG job = InterlockedIncrement(&b->next) - 1;
+        if (job >= b->total) break;
+        int host = b->ping ? job : job / b->portCount;
+        HostAddress addr = b->addresses[host];
+        int type = b->types[host];
+        wchar_t location[256] = L"", ip[64];
         if (type == 4 && p->showLocation) {
-            ipv4_get_location(inet_ntoa(addr.v4.sin_addr), location, 256);
-        } else if (type == 6) {
-             wcscpy_s(location, 256, L"IPv6地址");
-        }
-
-        for (int j = 0; j < portCount; j++) {
-            if (g_stopSignal) break; 
-
-            current++;
-            int port = ports[j];
-            wchar_t msg[256];
-            swprintf_s(msg, 256, L"扫描 (%d/%d): %s:%d", current, total, hosts[i], port);
-            post_log(hwnd, (current * 100) / (total ? total : 1), msg);
-
-            int open = 0;
-            // 根据类型调用不同的扫描模块
-            if (type == 4) {
-                open = ipv4_tcp_scan(addr.v4.sin_addr.s_addr, port, 2000); // 默认 2s 超时
-            } else if (type == 6) {
-                open = ipv6_tcp_scan(&addr.v6, port, 2000);
+            char text[INET_ADDRSTRLEN];
+            InetNtopA(AF_INET, &addr.v4.sin_addr, text, sizeof(text));
+            ipv4_get_location(text, location, 256);
+        } else if (type == 6) wcscpy_s(location, 256, L"IPv6地址");
+        if (b->ping) {
+            int received = 0, sent = 0, ttl = 0;
+            long totalRtt = 0;
+            for (int i = 0; type && i < p->retryCount && !is_task_stopped(); ++i) {
+                long rtt = 0;
+                ++sent;
+                int ok = type == 4
+                    ? ipv4_ping_host(addr.v4.sin_addr.s_addr, 1, p->timeoutMs, &rtt, &ttl)
+                    : ipv6_ping_host(&addr.v6, 1, p->timeoutMs, &rtt, &ttl);
+                if (ok) { ++received; totalRtt += rtt; }
             }
-
-            if (open) {
-                wchar_t portStr[16];
-                swprintf_s(portStr, 16, L"%d", port);
-                post_result(hwnd, hosts[i], portStr, L"开放 (Open)", location, L"", L"");
-            } 
+            if (!is_task_stopped()) {
+                wchar_t rtt[32] = L"N/A", loss[32] = L"100", hop[32] = L"N/A";
+                if (sent) swprintf_s(loss, 32, L"%.1f", 100.0 * (sent - received) / sent);
+                if (received) {
+                    swprintf_s(rtt, 32, L"%ld", totalRtt / received);
+                    if (type == 4) swprintf_s(hop, 32, L"%d", ttl);
+                }
+                post_result(p->hwndNotify, b->hosts[host], !type ? L"无效地址" : received ? L"在线" : L"超时", rtt, loss, hop, location);
+            }
+        } else if (type) {
+            int port = b->ports[job % b->portCount];
+            int open = type == 4 ? ipv4_tcp_scan(addr.v4.sin_addr.s_addr, port, p->timeoutMs)
+                                : ipv6_tcp_scan(&addr.v6, port, p->timeoutMs);
+            if (open && !is_task_stopped()) {
+                swprintf_s(ip, 64, L"%d", port);
+                post_result(p->hwndNotify, b->hosts[host], ip, L"开放 (Open)", location, L"", L"");
+            }
+        } else if (job % b->portCount == 0) {
+            post_result(p->hwndNotify, b->hosts[host], L"-", L"解析失败", L"", L"", L"");
         }
+        EnterCriticalSection(&b->reportLock);
+        ++b->completed;
+        wchar_t progress[128];
+        swprintf_s(progress, 128, L"%s：%ld/%d (%ld%%)", b->ping ? L"Ping" : L"扫描", b->completed, b->total, b->completed * 100 / b->total);
+        int stride = b->total / 100;
+        if (stride < 1) stride = 1;
+        if (b->completed % stride == 0 || b->completed == b->total)
+            post_log(p->hwndNotify, b->completed * 100 / b->total, progress);
+        LeaveCriticalSection(&b->reportLock);
     }
-
-    free_string_list(hosts, hostCount);
-    free(ports);
-    if (p->showLocation) ipv4_cleanup_qqwry();
-    free_thread_params(p);
-    
-    if (g_stopSignal) post_finish(hwnd, L"任务已由用户中止。");
-    else post_finish(hwnd, L"批量端口扫描完成。");
     return 0;
 }
+
+static unsigned int run_batch(ThreadParams* p, int ping) {
+    HWND hwnd = p->hwndNotify;
+    Batch b = {0};
+    int hostCount = 0;
+    b.params = p;
+    b.ping = ping;
+    b.hosts = split_hosts(p->targetInput, &hostCount);
+    if (!ping) b.ports = parse_ports(p->portsInput, &b.portCount);
+    const wchar_t* finish = L"批量任务完成。";
+    if (hostCount <= 0 || (!ping && b.portCount <= 0)) {
+        finish = L"输入无效：目标最多4096项；端口范围必须为1-65535。";
+        goto cleanup;
+    }
+    b.total = hostCount * (ping ? 1 : b.portCount);
+    if (b.total > 1000000) { finish = L"任务过大：每次最多100万个检测项，请缩小范围。"; goto cleanup; }
+    b.addresses = calloc(hostCount, sizeof(*b.addresses));
+    b.types = calloc(hostCount, sizeof(*b.types));
+    if (!b.addresses || !b.types) { finish = L"内存不足。"; goto cleanup; }
+    post_log(hwnd, 0, L"正在解析目标（每个目标仅解析一次）…");
+    for (int i = 0; i < hostCount && !is_task_stopped(); ++i)
+        b.types[i] = resolve_host(b.hosts[i], &b.addresses[i]);
+    if (p->showLocation) ipv4_init_qqwry();
+    InitializeCriticalSection(&b.reportLock);
+    HANDLE workers[32];
+    int n = 0;
+    int concurrency = p->concurrency;
+    if (concurrency < 1) concurrency = 1;
+    if (concurrency > 32) concurrency = 32;
+    for (int i = 0; i < concurrency && i < b.total; ++i) {
+        uintptr_t h = _beginthreadex(NULL, 0, batch_worker, &b, 0, NULL);
+        if (h) workers[n++] = (HANDLE)h;
+    }
+    if (n) {
+        WaitForMultipleObjects(n, workers, TRUE, INFINITE);
+        for (int i = 0; i < n; ++i) CloseHandle(workers[i]);
+    } else finish = L"无法创建工作线程。";
+    DeleteCriticalSection(&b.reportLock);
+    if (p->showLocation) ipv4_cleanup_qqwry();
+cleanup:
+    free(b.addresses);
+    free(b.types);
+    free_string_list(b.hosts, hostCount > 0 ? hostCount : 0);
+    free(b.ports);
+    free_thread_params(p);
+    post_finish(hwnd, is_task_stopped() ? L"任务已由用户中止。" : finish);
+    return 0;
+}
+
+unsigned int __stdcall thread_ping(void* arg) { return run_batch(arg, 1); }
+unsigned int __stdcall thread_port_scan(void* arg) { return run_batch(arg, 0); }
 
 unsigned int __stdcall thread_extract_ip(void* arg) {
     ThreadParams* p = (ThreadParams*)arg;
@@ -314,11 +249,11 @@ unsigned int __stdcall thread_extract_ip(void* arg) {
     
     // 1. 提取 IPv4
     ipv4_extract_search(p->targetInput, hwnd, p->showLocation);
-    if (g_stopSignal) goto cleanup;
+    if (is_task_stopped()) goto cleanup;
 
     // 2. 提取 IPv6
     ipv6_extract_search(p->targetInput, hwnd);
-    if (g_stopSignal) goto cleanup;
+    if (is_task_stopped()) goto cleanup;
 
     // 3. 提取 域名
     domain_extract_search(p->targetInput, hwnd);
@@ -327,7 +262,7 @@ cleanup:
     if (p->showLocation) ipv4_cleanup_qqwry();
     free_thread_params(p);
     
-    if (g_stopSignal) post_finish(hwnd, L"任务已由用户中止。");
+    if (is_task_stopped()) post_finish(hwnd, L"任务已由用户中止。");
     else post_finish(hwnd, L"提取任务完成。");
     return 0;
 }

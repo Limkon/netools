@@ -111,6 +111,7 @@ int ipv4_ping_host(unsigned long ip, int retry, int timeout, long* outRtt, int* 
     char sendData[] = "NetToolPing";
     DWORD replySize = sizeof(ICMP_ECHO_REPLY) + sizeof(sendData);
     void* replyBuffer = malloc(replySize);
+    if (!replyBuffer) { IcmpCloseHandle(hIcmp); return 0; }
     
     int successCount = 0;
     long totalRtt = 0;
@@ -164,8 +165,11 @@ int ipv4_tcp_scan(unsigned long ip, int port, int timeout) {
     tv.tv_usec = (timeout % 1000) * 1000;
 
     int ret = select(0, NULL, &writeFds, NULL, &tv);
+    int error = 0;
+    int errorSize = sizeof(error);
+    int open = ret > 0 && getsockopt(sock, SOL_SOCKET, SO_ERROR, (char*)&error, &errorSize) == 0 && error == 0;
     closesocket(sock);
-    return (ret > 0);
+    return open;
 }
 
 void ipv4_extract_search(const wchar_t* text, HWND hwnd, int showLocation) {

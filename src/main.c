@@ -1,4 +1,7 @@
-#include "network_tools.h" 
+#include "network_tools.h"
+#include "target_parser.h"
+#include <process.h>
+#include <commdlg.h>
 #include <windows.h>
 #include <commctrl.h>
 #include <stdio.h>
@@ -11,6 +14,12 @@
 #pragma comment(linker,"/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 // --- 控件 ID 定义 ---
+#define ID_EDIT_CONCURRENCY 123
+#define ID_BTN_DNS 124
+#define ID_BTN_TRACE 125
+#define ID_BTN_HTTP 126
+#define ID_EDIT_DIAG 127
+
 #define ID_BTN_BROWSE       101
 #define ID_RADIO_FILE       102
 #define ID_RADIO_TEXT       103
@@ -50,6 +59,8 @@ HWND hEditFile, hEditText, hEditTimeout, hEditCount, hEditPorts;
 HWND hEditSingleIp, hEditSinglePort;
 HWND hBtnProxy;
 int isProxySet = 0;
+HANDLE g_taskThread = NULL;
+BOOL g_closePending = FALSE;
 HFONT hSystemFont = NULL; 
 TaskType g_currentTask = 0; 
 
@@ -86,30 +97,28 @@ wchar_t* get_alloc_text(HWND hwnd) {
     int len = GetWindowTextLengthW(hwnd);
     if (len == 0) return _wcsdup(L"");
     wchar_t* buf = (wchar_t*)malloc((len + 2) * sizeof(wchar_t));
+    if (!buf) return NULL;
     GetWindowTextW(hwnd, buf, len + 1);
     return buf;
 }
 
 void add_list_row(const wchar_t* pipedData) {
     wchar_t* copy = _wcsdup(pipedData);
-    wchar_t* ctx;
-    wchar_t* token = wcstok_s(copy, L"|", &ctx);
-    
-    LVITEMW lvItem = {0};
-    lvItem.mask = LVIF_TEXT;
-    lvItem.iItem = ListView_GetItemCount(hList);
-    lvItem.iSubItem = 0;
-    lvItem.pszText = token ? token : L"";
-    
-    ListView_InsertItem(hList, &lvItem);
-    
-    int col = 1;
-    while ((token = wcstok_s(NULL, L"|", &ctx))) {
-        if (wcscmp(token, L"-") == 0) {
-            ListView_SetItemText(hList, lvItem.iItem, col++, L"");
-        } else {
-            ListView_SetItemText(hList, lvItem.iItem, col++, token);
-        }
+    if (!copy) return;
+    wchar_t* cell = copy;
+    int row = ListView_GetItemCount(hList);
+    for (int col = 0; col < 6; ++col) {
+        wchar_t* next = wcschr(cell, L'|');
+        if (next) *next++ = 0;
+        if (col == 0) {
+            LVITEMW item = {0};
+            item.mask = LVIF_TEXT;
+            item.iItem = row;
+            item.pszText = cell;
+            ListView_InsertItem(hList, &item);
+        } else ListView_SetItemText(hList, row, col, wcscmp(cell, L"-") ? cell : L"");
+        if (!next) break;
+        cell = next;
     }
     free(copy);
 }
@@ -163,34 +172,35 @@ int CALLBACK CompareListViewItems(LPARAM lParam1, LPARAM lParam2, LPARAM lParamS
 void CopyListViewSelection() {
     int count = ListView_GetSelectedCount(hList);
     if (count == 0) return;
-    int bufSize = count * 256; 
-    wchar_t* buffer = (wchar_t*)malloc(bufSize * sizeof(wchar_t));
-    buffer[0] = 0;
+    HWND header = ListView_GetHeader(hList);
+    int cols = Header_GetItemCount(header);
+    size_t capacity = (size_t)count * ((size_t)cols * 1025 + 2) + 1;
+    wchar_t* buffer = (wchar_t*)calloc(capacity, sizeof(wchar_t));
+    if (!buffer) return;
+    size_t used = 0;
     int item = -1;
     while ((item = ListView_GetNextItem(hList, item, LVNI_SELECTED)) != -1) {
-        wchar_t line[1024] = {0};
-        wchar_t cell[256];
-        HWND hHeader = ListView_GetHeader(hList);
-        int cols = Header_GetItemCount(hHeader);
-        for (int i = 0; i < cols; i++) {
-            ListView_GetItemText(hList, item, i, cell, 256);
-            wcscat_s(line, 1024, cell);
-            if (i < cols - 1) wcscat_s(line, 1024, L"\t");
+        wchar_t cell[1024];
+        for (int i = 0; i < cols; ++i) {
+            ListView_GetItemText(hList, item, i, cell, 1024);
+            size_t length = wcslen(cell);
+            memcpy(buffer + used, cell, length * sizeof(wchar_t));
+            used += length;
+            if (i < cols - 1) buffer[used++] = L'\t';
         }
-        wcscat_s(line, 1024, L"\r\n");
-        if (wcslen(buffer) + wcslen(line) >= bufSize) {
-            bufSize *= 2;
-            buffer = (wchar_t*)realloc(buffer, bufSize * sizeof(wchar_t));
-        }
-        wcscat_s(buffer, bufSize, line);
+        buffer[used++] = L'\r';
+        buffer[used++] = L'\n';
     }
     if (OpenClipboard(hMainWnd)) {
         EmptyClipboard();
         size_t size = (wcslen(buffer) + 1) * sizeof(wchar_t);
         HGLOBAL hGlob = GlobalAlloc(GMEM_MOVEABLE, size);
-        memcpy(GlobalLock(hGlob), buffer, size);
-        GlobalUnlock(hGlob);
-        SetClipboardData(CF_UNICODETEXT, hGlob);
+        void* destination = hGlob ? GlobalLock(hGlob) : NULL;
+        if (destination) {
+            memcpy(destination, buffer, size);
+            GlobalUnlock(hGlob);
+            if (!SetClipboardData(CF_UNICODETEXT, hGlob)) GlobalFree(hGlob);
+        } else if (hGlob) GlobalFree(hGlob);
         CloseClipboard();
     }
     free(buffer);
@@ -271,6 +281,17 @@ void RemoveDuplicateItems() {
     MessageBoxW(hMainWnd, msg, L"完成", MB_OK);
 }
 
+static void write_csv_cell(FILE* fp, const wchar_t* text) {
+    fputwc(L'"', fp);
+    /* Avoid spreadsheet formula evaluation for untrusted target names. */
+    if (wcschr(L"=+-@\t\r", *text) && *text) fputwc(L'\'', fp);
+    for (; *text; ++text) {
+        if (*text == L'"') fputwc(L'"', fp);
+        fputwc(*text, fp);
+    }
+    fputwc(L'"', fp);
+}
+
 void export_csv() {
     wchar_t path[MAX_PATH] = {0};
     OPENFILENAMEW ofn = {0};
@@ -287,17 +308,19 @@ void export_csv() {
             int rowCount = ListView_GetItemCount(hList);
             HWND hHeader = ListView_GetHeader(hList);
             int colCount = Header_GetItemCount(hHeader);
-            wchar_t buf[256];
+            wchar_t buf[1024];
             for (int j = 0; j < colCount; j++) {
                 HDITEMW hdi = { HDI_TEXT, 0, buf, NULL, 255, 0 };
                 Header_GetItem(hHeader, j, &hdi);
-                fwprintf(fp, L"%s%s", j == 0 ? L"" : L",", buf);
+                if (j) fputwc(L',', fp);
+                write_csv_cell(fp, buf);
             }
             fwprintf(fp, L"\n");
             for (int i = 0; i < rowCount; i++) {
                 for (int j = 0; j < colCount; j++) {
                     ListView_GetItemText(hList, i, j, buf, sizeof(buf)/sizeof(wchar_t));
-                    fwprintf(fp, L"%s%s", j == 0 ? L"" : L",", buf);
+                    if (j) fputwc(L',', fp);
+                    write_csv_cell(fp, buf);
                 }
                 fwprintf(fp, L"\n");
             }
@@ -308,8 +331,11 @@ void export_csv() {
 }
 
 void start_task(TaskType type) {
+    if (g_taskThread) {
+        MessageBoxW(hMainWnd, L"请先中止或等待当前任务完成。", L"任务运行中", MB_OK);
+        return;
+    }
     reset_stop_task();
-    g_currentTask = type;
     g_sortColumn = -1;
     g_sortAscending = TRUE;
 
@@ -317,14 +343,18 @@ void start_task(TaskType type) {
     if (!p) return;
     memset(p, 0, sizeof(ThreadParams));
 
+    p->task = type;
     p->hwndNotify = hMainWnd;
+    p->concurrency = GetDlgItemInt(hMainWnd, ID_EDIT_CONCURRENCY, NULL, FALSE);
     p->retryCount = GetDlgItemInt(hMainWnd, ID_EDIT_COUNT, NULL, FALSE);
     p->timeoutMs = GetDlgItemInt(hMainWnd, ID_EDIT_TIMEOUT, NULL, FALSE);
     
     // 获取归属地复选框状态
     p->showLocation = (IsDlgButtonChecked(hMainWnd, ID_CHECK_LOCATION) == BST_CHECKED);
 
-    if (type == TASK_SINGLE_SCAN) {
+    if (type == TASK_DNS || type == TASK_TRACE || type == TASK_HTTP) {
+        p->targetInput = get_alloc_text(GetDlgItem(hMainWnd, ID_EDIT_DIAG));
+    } else if (type == TASK_SINGLE_SCAN) {
         p->targetInput = get_alloc_text(hEditSingleIp); 
         p->portsInput = get_alloc_text(hEditSinglePort);
     } else {
@@ -333,18 +363,23 @@ void start_task(TaskType type) {
             wchar_t* path = get_alloc_text(hEditFile);
             FILE* f;
             if (_wfopen_s(&f, path, L"rb") == 0) {
-                fseek(f, 0, SEEK_END);
+                if (fseek(f, 0, SEEK_END) != 0) { fclose(f); free(path); free_thread_params(p); return; }
                 long sz = ftell(f);
-                fseek(f, 0, SEEK_SET);
-                char* buffer = (char*)malloc(sz + 1);
-                fread(buffer, 1, sz, f);
-                buffer[sz] = 0;
+                if (sz < 0 || sz > 4 * 1024 * 1024) {
+                    fclose(f); free(path); free_thread_params(p);
+                    MessageBoxW(hMainWnd, L"文件读取失败或超过4MB。", L"错误", MB_ICONERROR); return;
+                }
+                rewind(f);
+                char* buffer = (char*)malloc((size_t)sz + 1);
+                if (!buffer) { fclose(f); free(path); free_thread_params(p); return; }
+                size_t read = fread(buffer, 1, (size_t)sz, f);
                 fclose(f);
-                int wlen = MultiByteToWideChar(CP_UTF8, 0, buffer, -1, NULL, 0);
-                if (wlen == 0) wlen = MultiByteToWideChar(CP_ACP, 0, buffer, -1, NULL, 0);
-                p->targetInput = (wchar_t*)malloc((wlen + 1) * sizeof(wchar_t));
-                MultiByteToWideChar(CP_UTF8, 0, buffer, -1, p->targetInput, wlen);
-                p->targetInput[wlen] = 0;
+                buffer[read] = 0;
+                UINT codePage = CP_UTF8;
+                int wlen = MultiByteToWideChar(codePage, MB_ERR_INVALID_CHARS, buffer, -1, NULL, 0);
+                if (!wlen) { codePage = CP_ACP; wlen = MultiByteToWideChar(codePage, 0, buffer, -1, NULL, 0); }
+                p->targetInput = wlen ? (wchar_t*)calloc(wlen, sizeof(wchar_t)) : NULL;
+                if (p->targetInput) MultiByteToWideChar(codePage, 0, buffer, -1, p->targetInput, wlen);
                 free(buffer);
             } else {
                 p->targetInput = _wcsdup(L"");
@@ -356,6 +391,31 @@ void start_task(TaskType type) {
         }
     }
 
+    if (!p->targetInput || !*p->targetInput || p->timeoutMs < 100 || p->timeoutMs > 30000 ||
+        p->retryCount < 1 || p->retryCount > 100 || p->concurrency < 1 || p->concurrency > 32) {
+        MessageBoxW(hMainWnd, L"请输入目标；超时100-30000ms，Ping次数1-100，并发数1-32。", L"参数无效", MB_ICONWARNING);
+        free_thread_params(p); return;
+    }
+    if (type != TASK_EXTRACT && type != TASK_HTTP) {
+        int count = 0, portsCount = 1;
+        wchar_t** targets = split_hosts(p->targetInput, &count);
+        free_string_list(targets, count > 0 ? count : 0);
+        if (type == TASK_SCAN || type == TASK_SINGLE_SCAN) {
+            int* ports = parse_ports(p->portsInput, &portsCount);
+            free(ports);
+        }
+        if (count <= 0 || portsCount <= 0 || (long long)count * portsCount > 1000000) {
+            MessageBoxW(hMainWnd, L"目标输入无效或超过4096项；端口须为1-65535；每次最多100万个检测项。", L"参数无效", MB_ICONWARNING);
+            free_thread_params(p); return;
+        }
+        if (count > 256 || (long long)count * portsCount > 4096) {
+            if (MessageBoxW(hMainWnd, L"本次检测范围较大。请确认仅检测您拥有或获授权的目标，是否继续？", L"确认批量检测", MB_YESNO | MB_DEFBUTTON2) != IDYES) {
+                free_thread_params(p); return;
+            }
+        }
+    }
+    g_currentTask = type;
+    unsigned int (__stdcall *entry)(void*) = NULL;
     ListView_DeleteAllItems(hList);
     while(ListView_DeleteColumn(hList, 0));
 
@@ -370,7 +430,7 @@ void start_task(TaskType type) {
             LVCOLUMNW lvc = {0}; lvc.mask = LVCF_TEXT | LVCF_WIDTH; lvc.pszText = L"归属地"; lvc.cx = 200;
             ListView_InsertColumn(hList, colIdx++, &lvc);
         }
-        _beginthreadex(NULL, 0, thread_ping, p, 0, NULL);
+        entry = thread_ping;
     } 
     else if (type == TASK_SCAN) {
         int colIdx = 0;
@@ -383,7 +443,7 @@ void start_task(TaskType type) {
             LVCOLUMNW lvc = {0}; lvc.mask = LVCF_TEXT | LVCF_WIDTH; lvc.pszText = L"归属地"; lvc.cx = 200;
             ListView_InsertColumn(hList, colIdx++, &lvc);
         }
-        _beginthreadex(NULL, 0, thread_port_scan, p, 0, NULL);
+        entry = thread_port_scan;
     } 
     else if (type == TASK_EXTRACT) {
         LVCOLUMNW lvc = {0}; lvc.mask = LVCF_TEXT|LVCF_WIDTH; lvc.pszText = L"提取到的IP地址"; lvc.cx = 300;
@@ -392,7 +452,7 @@ void start_task(TaskType type) {
             LVCOLUMNW lvc2 = {0}; lvc2.mask = LVCF_TEXT | LVCF_WIDTH; lvc2.pszText = L"归属地"; lvc2.cx = 200;
             ListView_InsertColumn(hList, 1, &lvc2);
         }
-        _beginthreadex(NULL, 0, thread_extract_ip, p, 0, NULL);
+        entry = thread_extract_ip;
     }
     else if (type == TASK_SINGLE_SCAN) {
         int colIdx = 0;
@@ -405,8 +465,25 @@ void start_task(TaskType type) {
             LVCOLUMNW lvc = {0}; lvc.mask = LVCF_TEXT | LVCF_WIDTH; lvc.pszText = L"归属地"; lvc.cx = 200;
             ListView_InsertColumn(hList, colIdx++, &lvc);
         }
-        _beginthreadex(NULL, 0, thread_single_scan, p, 0, NULL);
+        entry = thread_single_scan;
+    } else {
+        wchar_t* dns[] = {L"目标", L"记录类型", L"地址", L"来源", L"备注"};
+        wchar_t* trace[] = {L"目标", L"跳数", L"路由地址", L"延迟", L"状态"};
+        wchar_t* http[] = {L"目标", L"HTTP状态码", L"耗时", L"协议", L"备注"};
+        wchar_t** cols = type == TASK_DNS ? dns : type == TASK_TRACE ? trace : http;
+        for (int i = 0; i < 5; ++i) {
+            LVCOLUMNW col = {0}; col.mask = LVCF_TEXT | LVCF_WIDTH;
+            col.pszText = cols[i]; col.cx = i == 0 ? 220 : 150;
+            ListView_InsertColumn(hList, i, &col);
+        }
+        entry = thread_diagnostics;
     }
+    g_taskThread = (HANDLE)_beginthreadex(NULL, 0, entry, p, 0, NULL);
+    if (!g_taskThread) {
+        free_thread_params(p);
+        MessageBoxW(hMainWnd, L"无法启动任务线程。", L"错误", MB_ICONERROR);
+    }
+
 }
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLine, int nCmdShow) {
@@ -435,7 +512,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
     hMainWnd = CreateWindowExW(WS_EX_ACCEPTFILES, 
         L"NetToolProClass", L"多功能网络工具", 
         WS_OVERLAPPEDWINDOW, 
-        CW_USEDEFAULT, CW_USEDEFAULT, 920, 750, NULL, NULL, hInstance, NULL);
+        CW_USEDEFAULT, CW_USEDEFAULT, 920, 800, NULL, NULL, hInstance, NULL);
 
     ShowWindow(hMainWnd, nCmdShow);
     UpdateWindow(hMainWnd);
@@ -468,11 +545,14 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
             CreateWindowW(L"BUTTON", L"粘贴文本:", WS_CHILD|WS_VISIBLE|BS_AUTORADIOBUTTON, 30, grp1Y+55, 80, 20, hWnd, (HMENU)ID_RADIO_TEXT, hInst, NULL);
             hEditText = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD|WS_VISIBLE|WS_VSCROLL|ES_MULTILINE|ES_WANTRETURN, 110, grp1Y+55, 370, 90, hWnd, (HMENU)ID_EDIT_TEXT, hInst, NULL);
 
-            CreateWindowW(L"STATIC", L"Ping超时(ms):", WS_CHILD|WS_VISIBLE, 500, grp1Y+55, 90, 20, hWnd, NULL, hInst, NULL);
+            CreateWindowW(L"STATIC", L"超时(ms):", WS_CHILD|WS_VISIBLE, 500, grp1Y+55, 90, 20, hWnd, NULL, hInst, NULL);
             hEditTimeout = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"1000", WS_CHILD|WS_VISIBLE|ES_NUMBER, 600, grp1Y+53, 60, 23, hWnd, (HMENU)ID_EDIT_TIMEOUT, hInst, NULL);
             
             CreateWindowW(L"STATIC", L"Ping次数:", WS_CHILD|WS_VISIBLE, 500, grp1Y+85, 90, 20, hWnd, NULL, hInst, NULL);
             hEditCount = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"5", WS_CHILD|WS_VISIBLE|ES_NUMBER, 600, grp1Y+83, 60, 23, hWnd, (HMENU)ID_EDIT_COUNT, hInst, NULL);
+
+            CreateWindowW(L"STATIC", L"并发(1-32):", WS_CHILD|WS_VISIBLE, 700, grp1Y+55, 85, 20, hWnd, NULL, hInst, NULL);
+            CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"8", WS_CHILD|WS_VISIBLE|ES_NUMBER, 790, grp1Y+53, 60, 23, hWnd, (HMENU)ID_EDIT_CONCURRENCY, hInst, NULL);
 
             // IP 归属地复选框 - 默认不勾选 (BST_UNCHECKED)
             CreateWindowW(L"BUTTON", L"显示 IP 归属地 (需 qqwry.dat)", WS_CHILD|WS_VISIBLE|BS_AUTOCHECKBOX, 500, grp1Y+120, 200, 20, hWnd, (HMENU)ID_CHECK_LOCATION, hInst, NULL);
@@ -490,7 +570,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
             hBtnProxy = CreateWindowW(L"BUTTON", L"设置系统代理", WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON, 530, btnY, 100, 30, hWnd, (HMENU)ID_BTN_PROXY, hInst, NULL);
 
             int grp2Y = 250;
-            CreateWindowW(L"BUTTON", L"单个目标扫描", WS_CHILD|WS_VISIBLE|BS_GROUPBOX, 10, grp2Y, 880, 60, hWnd, NULL, hInst, NULL);
+            CreateWindowW(L"BUTTON", L"单个扫描 / 网络诊断", WS_CHILD|WS_VISIBLE|BS_GROUPBOX, 10, grp2Y, 880, 105, hWnd, NULL, hInst, NULL);
             
             CreateWindowW(L"STATIC", L"目标IP:", WS_CHILD|WS_VISIBLE, 30, grp2Y+25, 50, 20, hWnd, NULL, hInst, NULL);
             hEditSingleIp = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"127.0.0.1", WS_CHILD|WS_VISIBLE, 85, grp2Y+23, 120, 23, hWnd, (HMENU)ID_EDIT_SINGLE_IP, hInst, NULL);
@@ -500,12 +580,18 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
             
             CreateWindowW(L"BUTTON", L"扫描指定目标", WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON, 600, grp2Y+20, 120, 30, hWnd, (HMENU)ID_BTN_SINGLE_SCAN, hInst, NULL);
 
-            CreateWindowW(L"STATIC", L"运行结果 (右键可复制/全选):", WS_CHILD|WS_VISIBLE, 10, 320, 200, 20, hWnd, NULL, hInst, NULL);
+            CreateWindowW(L"STATIC", L"域名/URL:", WS_CHILD|WS_VISIBLE, 30, grp2Y+68, 70, 20, hWnd, NULL, hInst, NULL);
+            CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"example.com", WS_CHILD|WS_VISIBLE|ES_AUTOHSCROLL, 105, grp2Y+65, 360, 23, hWnd, (HMENU)ID_EDIT_DIAG, hInst, NULL);
+            CreateWindowW(L"BUTTON", L"DNS查询", WS_CHILD|WS_VISIBLE, 480, grp2Y+62, 100, 28, hWnd, (HMENU)ID_BTN_DNS, hInst, NULL);
+            CreateWindowW(L"BUTTON", L"路由追踪", WS_CHILD|WS_VISIBLE, 590, grp2Y+62, 100, 28, hWnd, (HMENU)ID_BTN_TRACE, hInst, NULL);
+            CreateWindowW(L"BUTTON", L"HTTP/HTTPS", WS_CHILD|WS_VISIBLE, 700, grp2Y+62, 120, 28, hWnd, (HMENU)ID_BTN_HTTP, hInst, NULL);
+
+            CreateWindowW(L"STATIC", L"运行结果 (右键可复制/全选):", WS_CHILD|WS_VISIBLE, 10, 365, 200, 20, hWnd, NULL, hInst, NULL);
             
             // 列表
             hList = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", 
                 WS_CHILD|WS_VISIBLE|LVS_REPORT|LVS_SHOWSELALWAYS, 
-                10, 340, 880, 320, hWnd, (HMENU)ID_LIST_RESULT, hInst, NULL);
+                10, 385, 880, 320, hWnd, (HMENU)ID_LIST_RESULT, hInst, NULL);
             ListView_SetExtendedListViewStyle(hList, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES);
 
             CreateWindowW(L"BUTTON", L"导出结果为 CSV", WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON, 10, 670, 120, 25, hWnd, (HMENU)ID_BTN_EXPORT, hInst, NULL);
@@ -597,6 +683,9 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
             CheckDlgButton(hWnd, ID_RADIO_FILE, LOWORD(wParam)==ID_RADIO_FILE ? BST_CHECKED : BST_UNCHECKED);
             CheckDlgButton(hWnd, ID_RADIO_TEXT, LOWORD(wParam)==ID_RADIO_TEXT ? BST_CHECKED : BST_UNCHECKED);
             break;
+        case ID_BTN_DNS: start_task(TASK_DNS); break;
+        case ID_BTN_TRACE: start_task(TASK_TRACE); break;
+        case ID_BTN_HTTP: start_task(TASK_HTTP); break;
         case ID_BTN_PING: start_task(TASK_PING); break;
         case ID_BTN_SCAN: start_task(TASK_SCAN); break;
         case ID_BTN_EXTRACT: start_task(TASK_EXTRACT); break;
@@ -610,6 +699,9 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
                     MessageBoxW(hWnd, L"系统代理已取消。", L"提示", MB_OK);
                 }
             } else {
+                if (g_currentTask != TASK_SCAN && g_currentTask != TASK_SINGLE_SCAN) {
+                    MessageBoxW(hWnd, L"请从端口扫描结果中选择代理。", L"提示", MB_OK); break;
+                }
                 int idx = ListView_GetSelectionMark(hList);
                 if (idx == -1) {
                     MessageBoxW(hWnd, L"请先在列表中选中包含 IP 和 端口 的一行。", L"提示", MB_OK);
@@ -657,9 +749,28 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
             wchar_t* msg = (wchar_t*)lParam;
             SendMessageW(hStatus, SB_SETTEXTW, 0, (LPARAM)msg);
             free(msg);
+            if (g_taskThread) {
+                WaitForSingleObject(g_taskThread, INFINITE);
+                CloseHandle(g_taskThread);
+                g_taskThread = NULL;
+            }
+            if (g_closePending) DestroyWindow(hWnd);
         }
         break;
-        
+
+    case WM_GETMINMAXINFO:
+        ((MINMAXINFO*)lParam)->ptMinTrackSize.x = 920;
+        ((MINMAXINFO*)lParam)->ptMinTrackSize.y = 650;
+        return 0;
+
+    case WM_CLOSE:
+        if (g_taskThread) {
+            g_closePending = TRUE;
+            signal_stop_task();
+            SendMessageW(hStatus, SB_SETTEXTW, 0, (LPARAM)L"正在等待网络调用结束后退出…");
+        } else DestroyWindow(hWnd);
+        return 0;
+
     case WM_SIZE:
         SendMessage(hStatus, WM_SIZE, 0, 0);
         RECT rc;
@@ -682,7 +793,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 
         if (hList) {
             int listBottomMargin = statusHeight + 35; 
-            int listH = rc.bottom - 340 - listBottomMargin;
+            int listH = rc.bottom - 385 - listBottomMargin;
             if (listH < 100) listH = 100; 
             SetWindowPos(hList, NULL, 0, 0, rc.right - 20, listH, SWP_NOMOVE | SWP_NOZORDER);
         }
