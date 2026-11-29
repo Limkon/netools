@@ -17,7 +17,9 @@ typedef enum {
     TASK_DNS,
     TASK_TRACE,
     TASK_HTTP,
-    TASK_EXTRACT
+    TASK_EXTRACT,
+    TASK_MONITOR,
+    TASK_CERT
 } TaskType;
 
 typedef struct {
@@ -25,13 +27,20 @@ typedef struct {
     wchar_t* targetInput;  
     wchar_t* portsInput;   
     TaskType task;
+    wchar_t dnsServer[64];
+    unsigned short dnsType; /* 0 = common record types */
+    int intervalMs;
+    int alertDays;
     int concurrency;
     int retryCount;
     int timeoutMs;
     int showLocation; 
 } ThreadParams;
 
+unsigned int __stdcall thread_monitor(void* arg);
+
 // 任务控制
+int is_task_stopped(void);
 void signal_stop_task(); 
 void reset_stop_task();  
 
